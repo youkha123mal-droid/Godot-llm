@@ -1,0 +1,32 @@
+name: Symbolize crash
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  symbolize:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Setup NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+
+      - name: Download built library
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download --repo "$GITHUB_REPOSITORY" --name godot_llm-with-arm32 --dir art
+
+      - name: Show crash location
+        run: |
+          LIB=$(find art -name 'libgodot_llm.android.release.arm32.so' | head -n1)
+          "${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-addr2line" \
+            -e "$LIB" -f -C -i -p \
+            0x315469 0x38725f 0x36fa01 0x36f905 0x2d6431 0x2323d1 \
+            0x21c4c9 0x21c795 0x229193 0x22914b 0x27f53d
+            
