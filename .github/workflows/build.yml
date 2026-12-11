@@ -1,0 +1,109 @@
+name: Build Godot LLM ARM32
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream tag (empty = latest release)"
+        required: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: Adriankhl/godot-llm
+    steps:
+      - name: Resolve release tag
+        run: |
+          TAG="${{ inputs.ref }}"
+          [ -n "$TAG" ] || TAG=$(gh release view --repo "$UPSTREAM" --json tagName -q .tagName)
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Checkout upstream with submodules
+        uses: actions/checkout@v4
+        with:
+          repository: Adriankhl/godot-llm
+          ref: ${{ env.TAG }}
+          submodules: recursive
+
+      - name: Setup NDK
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build Release and Debug
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          FLAGS="-march=armv7-a -mfpu=neon -mfloat-abi=softfp"
+          mkdir -p out
+          for TYPE in Release Debug; do
+            L=${TYPE,,}
+            cmake -S . -B build-$L -GNinja \
+              -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+              -DANDROID_ABI=armeabi-v7a -DANDROID_PLATFORM=android-23 \
+              -DANDROID_STL=c++_static \
+              -DCMAKE_BUILD_TYPE=$TYPE \
+              -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+              -DLLAMA_NATIVE=OFF -DLLAMA_VULKAN=OFF \
+              -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS"
+            # llama.cpp may add newer FPU/arch flags for ARM; force the ARMv7 baseline
+            sed -i -E 's/-mfpu=[A-Za-z0-9.-]+/-mfpu=neon/g; s/-march=armv8[A-Za-z0-9.+-]*/-march=armv7-a/g' build-$L/build.ninja
+            cmake --build build-$L -j "$(nproc)"
+            mapfile -t LIBS < <(find build-$L -name 'libgodot_llm*.so')
+            [ "${#LIBS[@]}" -eq 1 ] || { echo "Expected 1 library, got: ${LIBS[*]}"; exit 1; }
+            cp "${LIBS[0]}" out/libgodot_llm.android.$L.arm32.so
+          done
+
+      - name: Verify ARM32
+        env:
+          NDK: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for F in out/*.so; do
+            echo "== $F"
+            readelf -h "$F" > h.txt
+            readelf -A "$F" > a.txt
+            "$BIN/llvm-nm" -D --defined-only "$F" > sym.txt
+            readelf -d "$F" > d.txt
+            cat h.txt a.txt
+            grep -E 'Class:.*ELF32' h.txt
+            grep -E 'Machine:.*ARM$' h.txt
+            grep -E 'Tag_CPU_arch: v7' a.txt
+            if grep -E 'ARMv8|Tag_CPU_arch: v8' a.txt; then echo "ARMv8 code found"; exit 1; fi
+            grep -w llm_library_init sym.txt
+            grep NEEDED d.txt
+            if grep -E 'libvulkan|libc\+\+_shared' d.txt; then echo "Unwanted dependency"; exit 1; fi
+          done
+
+      - name: Package addon
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --repo "$UPSTREAM" --pattern '*cpu*.zip' --dir rel
+          [ "$(ls rel/*.zip | wc -l)" -eq 1 ] || { ls rel; exit 1; }
+          unzip -q rel/*.zip -d unz
+          EXT=$(find unz -name godot_llm.gdextension | head -n1)
+          ADDON=$(dirname "$EXT")
+          mkdir -p dist/addons
+          cp -r "$ADDON" dist/addons/godot_llm
+          cp out/*.so dist/addons/godot_llm/bin/
+          G=dist/addons/godot_llm/godot_llm.gdextension
+          sed -i '/^android\..*\.arm32/d' $G
+          sed -i '/^\[libraries\]/a android.debug.arm32 = "bin/libgodot_llm.android.debug.arm32.so"\nandroid.release.arm32 = "bin/libgodot_llm.android.release.arm32.so"' $G
+          # every referenced library must exist
+          grep -E '^[a-z]' $G | grep -o '"bin/[^"]*"' | tr -d '"' | while read -r P; do
+            test -s "dist/addons/godot_llm/$P" || { echo "Missing $P"; exit 1; }
+          done
+
+      - name: Upload ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot_llm-with-arm32
+          path: dist/
