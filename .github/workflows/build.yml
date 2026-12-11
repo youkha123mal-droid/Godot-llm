@@ -41,7 +41,7 @@ jobs:
           NDK: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          FLAGS="-march=armv7-a -mfpu=neon -mfloat-abi=softfp"
+          FLAGS="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp"
           mkdir -p out
           for TYPE in Release Debug; do
             L=${TYPE,,}
@@ -51,10 +51,10 @@ jobs:
               -DANDROID_STL=c++_static \
               -DCMAKE_BUILD_TYPE=$TYPE \
               -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-              -DLLAMA_NATIVE=OFF -DLLAMA_VULKAN=OFF \
+              -DLLAMA_NATIVE=OFF -DLLAMA_VULKAN=OFF -DLLAMA_LLAMAFILE=OFF \
               -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS"
             # llama.cpp may add newer FPU/arch flags for ARM; force the ARMv7 baseline
-            sed -i -E 's/-mfpu=[A-Za-z0-9.-]+/-mfpu=neon/g; s/-march=armv8[A-Za-z0-9.+-]*/-march=armv7-a/g' build-$L/build.ninja
+            sed -i -E 's/-mfpu=[A-Za-z0-9.-]+/-mfpu=neon-vfpv4/g; s/-march=armv8[A-Za-z0-9.+-]*/-march=armv7-a/g' build-$L/build.ninja
             cmake --build build-$L -j "$(nproc)"
             mapfile -t LIBS < <(find build-$L -name 'libgodot_llm*.so')
             [ "${#LIBS[@]}" -eq 1 ] || { echo "Expected 1 library, got: ${LIBS[*]}"; exit 1; }
