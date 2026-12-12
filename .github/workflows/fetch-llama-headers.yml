@@ -1,0 +1,38 @@
+name: Fetch new llama.cpp headers
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "llama.cpp tag"
+        required: true
+        default: "b5200"
+
+jobs:
+  fetch:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Clone llama.cpp
+        run: |
+          git clone --depth 1 --branch "${{ inputs.tag }}" https://github.com/ggml-org/llama.cpp llama.cpp
+          cd llama.cpp && git log -1 --format='%H %cd' && ls
+
+      - name: Collect
+        run: |
+          mkdir -p pack/include pack/common pack/llava pack/ggml
+          cd llama.cpp
+          cp include/llama*.h ../pack/include/
+          cp common/common.h common/sampling.h common/arg.h common/log.h common/json-schema-to-grammar.h ../pack/common/ 2>/dev/null || true
+          cp CMakeLists.txt ../pack/ ; cp common/CMakeLists.txt ../pack/common/ ; cp ggml/CMakeLists.txt ../pack/ggml/
+          cp ggml/src/ggml-cpu/CMakeLists.txt ../pack/ggml/cpu_CMakeLists.txt 2>/dev/null || true
+          for d in examples/llava tools/llava tools/mtmd; do
+            [ -d "$d" ] && mkdir -p "../pack/$d" && cp "$d"/*.h "$d"/CMakeLists.txt "../pack/$d/" 2>/dev/null || true
+          done
+          ls examples tools 2>/dev/null > ../pack/dirs.txt || true
+          git log -1 --format='%H %cd' > ../pack/VERSION.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-headers
+          path: pack/
+          
