@@ -1,0 +1,40 @@
+name: Collect sources
+
+on:
+  workflow_dispatch:
+
+jobs:
+  collect:
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Resolve release tag
+        run: |
+          TAG=$(gh release view --repo Adriankhl/godot-llm --json tagName -q .tagName)
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Checkout upstream with submodules
+        uses: actions/checkout@v4
+        with:
+          repository: Adriankhl/godot-llm
+          ref: ${{ env.TAG }}
+          submodules: recursive
+
+      - name: Collect
+        run: |
+          mkdir -p pack
+          echo "godot-llm tag: $TAG" > pack/VERSIONS.txt
+          git rev-parse HEAD >> pack/VERSIONS.txt
+          git submodule status >> pack/VERSIONS.txt
+          (cd llama.cpp && git describe --tags --always >> ../pack/VERSIONS.txt || true)
+          cat pack/VERSIONS.txt
+          cp -r src CMakeLists.txt .gitmodules godot_llm.gdextension pack/ 2>/dev/null || true
+          ls llama.cpp/examples > pack/llamacpp_examples.txt || true
+          ls llama.cpp/common > pack/llamacpp_common.txt || true
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-llm-sources
+          path: pack/
