@@ -41,8 +41,8 @@ jobs:
 
       - name: Unpack port files
         run: |
-          test -s mine/port.b64 || { echo "port.b64 is missing from the repo root"; exit 1; }
-          base64 -d mine/port.b64 | tar xz
+          test -s mine/.github/port.b64 || { echo "port.b64 is missing from .github/"; exit 1; }
+          base64 -d mine/.github/port.b64 | tar xz
           python3 port/port.py
 
       - name: Setup NDK
@@ -138,4 +138,3 @@ jobs:
         with:
           name: godot_llm-modern-arm32
           path: dist/
-          
