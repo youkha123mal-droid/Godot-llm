@@ -1,0 +1,179 @@
+name: Train Arabic Chat Model
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "ساعات التدريب الأساسي (أقصى حد 4.5)"
+        default: "4.5"
+
+concurrency:
+  group: arabic-llm
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      HOURS: ${{ inputs.hours }}
+    steps:
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy datasets sentencepiece transformers
+
+      - name: Restore previous training
+        uses: actions/cache/restore@v6
+        with:
+          path: state
+          key: arabic-llama-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: arabic-llama-
+
+      - name: Write training code
+        run: |
+          cat > train.py <<'EOF'
+          import os, time
+          import numpy as np
+          import torch, torch.nn.functional as F
+          from transformers import LlamaConfig, LlamaForCausalLM
+          import sentencepiece as spm
+
+          CFG = dict(vocab=8000, dim=384, layers=8, heads=6, block=256)
+
+          def build():
+              return LlamaForCausalLM(LlamaConfig(
+                  vocab_size=CFG["vocab"], hidden_size=CFG["dim"], intermediate_size=1024,
+                  num_hidden_layers=CFG["layers"], num_attention_heads=CFG["heads"],
+                  max_position_embeddings=CFG["block"], tie_word_embeddings=True,
+                  bos_token_id=1, eos_token_id=2))
+
+          def prepare():
+              if os.path.exists("state/chat.npy"):
+                  return
+              from datasets import load_dataset
+              wiki = load_dataset("wikimedia/wikipedia", "20231101.ar", split="train", streaming=True)
+              texts = [r["text"][:3000] for r in wiki.take(60000)]
+              chats = load_dataset("arbml/CIDAR", split="train")
+              pairs = [(r["instruction"].strip(), r["output"].strip()) for r in chats]
+              corpus = texts[::3] + [q + " " + a for q, a in pairs]
+              spm.SentencePieceTrainer.train(
+                  sentence_iterator=iter(corpus), model_prefix="state/spm",
+                  vocab_size=CFG["vocab"], model_type="bpe", max_sentence_length=20000,
+                  user_defined_symbols=["<user>", "<bot>"])
+              sp = spm.SentencePieceProcessor(model_file="state/spm.model")
+              def save(name, docs):
+                  ids = []
+                  for d in docs:
+                      ids += [sp.bos_id()] + sp.encode(d) + [sp.eos_id()]
+                  np.save(name, np.array(ids, dtype=np.uint16))
+              save("state/wiki.npy", texts)
+              save("state/chat.npy", [f"<user> {q} <bot> {a}" for q, a in pairs])
+
+          def batch(data, n=16):
+              T = CFG["block"]
+              ix = np.random.randint(0, len(data) - T - 1, n)
+              b = torch.from_numpy(np.stack([data[i:i+T+1] for i in ix]).astype(np.int64))
+              return b[:, :-1], b[:, 1:]
+
+          def run(model, opt, datas, seconds, lr, step, path):
+              start = last = time.time()
+              while time.time() - start < seconds:
+                  data = datas[step % len(datas)]
+                  for g in opt.param_groups:
+                      g["lr"] = lr * min(1, (step + 1) / 200)
+                  x, y = batch(data)
+                  loss = F.cross_entropy(model(x).logits.flatten(0, 1), y.flatten())
+                  opt.zero_grad(set_to_none=True)
+                  loss.backward()
+                  torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                  opt.step()
+                  step += 1
+                  if step % 50 == 0:
+                      print(f"step {step} loss {loss.item():.3f}", flush=True)
+                  if time.time() - last > 600:
+                      torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step}, path)
+                      last = time.time()
+              torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "step": step}, path)
+
+          def reply(model, sp, text):
+              ids = [sp.bos_id()] + sp.encode(f"<user> {text} <bot>")[-150:]
+              n = len(ids)
+              with torch.no_grad():
+                  while len(ids) < CFG["block"]:
+                      logits = model(torch.tensor([ids])).logits[0, -1]
+                      for t in set(ids[n:]):
+                          logits[t] -= 1.0
+                      top, idx = torch.topk(logits / 0.7, 40)
+                      nxt = idx[torch.multinomial(F.softmax(top, -1), 1)].item()
+                      if nxt == sp.eos_id():
+                          break
+                      ids.append(nxt)
+              return sp.decode(ids[n:])
+
+          def train():
+              torch.set_num_threads(os.cpu_count())
+              os.makedirs("state", exist_ok=True)
+              os.makedirs("release", exist_ok=True)
+              prepare()
+              wiki = np.load("state/wiki.npy", mmap_mode="r")
+              chats = np.load("state/chat.npy", mmap_mode="r")
+              model = build()
+              print("params:", sum(p.numel() for p in model.parameters()))
+              opt = torch.optim.AdamW(model.parameters(), lr=4e-4, weight_decay=0.05)
+              step = 0
+              if os.path.exists("state/base.pt"):
+                  c = torch.load("state/base.pt", weights_only=True)
+                  model.load_state_dict(c["model"])
+                  opt.load_state_dict(c["opt"])
+                  step = c["step"]
+              hours = min(float(os.environ.get("HOURS") or 4.5), 4.5)
+              run(model, opt, [wiki], hours * 3600, 4e-4, step, "state/base.pt")
+              # fine-tune a copy for chat (base.pt stays untouched)
+              ft = torch.optim.AdamW(model.parameters(), lr=1e-4, weight_decay=0.05)
+              run(model, ft, [chats, chats, chats, wiki], 1800, 1e-4, 200, "chat_ckpt.pt")
+              model.eval()
+              model.save_pretrained("hf")
+              sp = spm.SentencePieceProcessor(model_file="state/spm.model")
+              for q in ["السلام عليكم", "ما هي عاصمة مصر؟", "اديني نصيحة للمذاكرة"]:
+                  print(q, "->", reply(model, sp, q))
+
+          if __name__ == "__main__":
+              train()
+          EOF
+
+      - name: Train
+        run: python train.py
+
+      - name: Save progress
+        if: always()
+        uses: actions/cache/save@v6
+        with:
+          path: state
+          key: arabic-llama-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Convert to GGUF
+        run: |
+          cp state/spm.model hf/tokenizer.model
+          git clone --depth 1 https://github.com/ggml-org/llama.cpp
+          python -m venv conv
+          conv/bin/pip install -r llama.cpp/requirements/requirements-convert_hf_to_gguf.txt
+          conv/bin/python llama.cpp/convert_hf_to_gguf.py hf --outtype f16 --outfile release/arabic-chat.gguf
+          cat > release/Modelfile <<'EOF'
+          FROM ./arabic-chat.gguf
+          TEMPLATE "<user> {{ .Prompt }} <bot>"
+          PARAMETER temperature 0.7
+          PARAMETER repeat_penalty 1.2
+          PARAMETER num_ctx 256
+          PARAMETER num_predict 100
+          EOF
+          ls -lh release
+
+      - name: Upload model
+        uses: actions/upload-artifact@v7
+        with:
+          name: arabic-chat-model
+          path: release/
