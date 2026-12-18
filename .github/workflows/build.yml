@@ -10,6 +10,9 @@ on:
       godot_cpp_tag:
         description: "godot-cpp tag (latest = newest)"
         default: "latest"
+      api_version:
+        description: "Oldest Godot version the addon must support (godot-cpp 10)"
+        default: "4.3"
       ndk_version:
         description: "Android NDK version, e.g. 28.0.13004108 (latest = newest)"
         default: "latest"
@@ -176,7 +179,8 @@ jobs:
             -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DGGML_NATIVE=OFF -DGGML_VULKAN=OFF -DGGML_OPENMP=OFF -DGGML_LLAMAFILE=OFF \
-            -DGODOT_DISABLE_EXCEPTIONS=OFF $EXTRA \
+            -DGODOTCPP_API_VERSION=${{ inputs.api_version }} \
+            -DGODOT_DISABLE_EXCEPTIONS=OFF -DGODOTCPP_DISABLE_EXCEPTIONS=OFF $EXTRA \
             -DCMAKE_C_FLAGS="$CF" -DCMAKE_CXX_FLAGS="$CF -Wno-c++11-narrowing" \
             -DCMAKE_SHARED_LINKER_FLAGS="$LDF" 2>&1 | tee logs/configure.log
           [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "CONFIGURE FAILED"; exit 1; }
@@ -191,7 +195,7 @@ jobs:
           test -n "$LIB"
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$LIB"
           cp "$LIB" out/libgodot_llm.android.release.$SUF.so
-          python3 -c "import json;h=json.load(open('godot-cpp/gdextension/extension_api.json'))['header'];print('%d.%d'%(h['version_major'],h['version_minor']))" > out/compat-$SUF.txt || echo 4.2 > out/compat-$SUF.txt
+          echo "${{ inputs.api_version }}" > out/compat-$SUF.txt
 
       - name: Upload build logs
         if: always()
