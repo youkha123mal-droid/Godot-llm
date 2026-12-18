@@ -1,6 +1,6 @@
+
 name: Build Godot LLM (from scratch, latest llama.cpp)
 
-# Builds a new GDExtension "GDLlama" (CPU only) for Android ARM32 + ARM64 against the newest llama.cpp.
 on:
   workflow_dispatch:
     inputs:
@@ -24,9 +24,11 @@ jobs:
       fail-fast: false
       matrix:
         abi: [armeabi-v7a, arm64-v8a]
+
     env:
       GH_TOKEN: ${{ github.token }}
       ABI: ${{ matrix.abi }}
+
     steps:
       - name: Get sources
         run: |
@@ -34,6 +36,7 @@ jobs:
           if [ "$TAG" = "latest" ]; then
             TAG=$(gh release view --repo ggml-org/llama.cpp --json tagName -q .tagName)
           fi
+
           GTAG="${{ inputs.godot_cpp_tag }}"
           if [ "$GTAG" = "latest" ]; then
             TAGS=$(git ls-remote --tags --refs https://github.com/godotengine/godot-cpp | sed 's#.*refs/tags/##')
@@ -41,6 +44,7 @@ jobs:
             [ -n "$GTAG" ] || GTAG=$(echo "$TAGS" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$' | sort -V | tail -n1 || true)
             [ -n "$GTAG" ] || GTAG=$(echo "$TAGS" | grep -E '^godot-[0-9.]+-stable$' | sort -V | tail -n1)
           fi
+
           echo "llama.cpp: $TAG   godot-cpp: $GTAG"
           git clone -q --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp llama.cpp
           git clone -q --depth 1 --branch "$GTAG" https://github.com/godotengine/godot-cpp godot-cpp
@@ -49,7 +53,7 @@ jobs:
         run: |
           MISSING=0
           for f in llama_model_load_from_file llama_model_free llama_init_from_model llama_free \
-            llama_model_get_vocab llama_tokenize llama_token_to_piece llama_vocab_is_eog \
+            llama_model_get_vocab llama_vocab_n_tokens llama_tokenize llama_token_to_piece llama_vocab_is_eog \
             llama_batch_get_one llama_decode llama_n_ctx llama_log_set llama_backend_init \
             llama_model_default_params llama_context_default_params llama_sampler_chain_default_params \
             llama_sampler_chain_init llama_sampler_chain_add llama_sampler_sample llama_sampler_free \
@@ -57,9 +61,16 @@ jobs:
             llama_sampler_init_temp llama_sampler_init_dist llama_sampler_init_greedy \
             llama_sampler_init_penalties llama_sampler_init_grammar \
             llama_chat_apply_template llama_model_chat_template; do
-            grep -q "$f" llama.cpp/include/llama.h || { echo "MISSING in llama.h: $f"; MISSING=1; }
+            grep -q "$f" llama.cpp/include/llama.h || {
+              echo "MISSING in llama.h: $f"
+              MISSING=1
+            }
           done
-          [ "$MISSING" = 0 ] || { echo "llama.cpp API changed, the addon code needs an update"; exit 1; }
+
+          [ "$MISSING" = 0 ] || {
+            echo "llama.cpp API changed, the addon code needs an update"
+            exit 1
+          }
 
       - name: Write addon sources
         run: |
@@ -145,19 +156,65 @@ jobs:
           Oc3z2ehdf2Fg76yH5/ofxPD1yNm0eNlSb7gr+cMYlNptyXjBmgkQeuv3jur+uX/un/vn/rl/7p/7
           5/65f+70/AsDGioAAFAAAA==
           B64EOF
+
           base64 -d pkg.b64 | tar xz
+
+      - name: Fix llama.cpp API compatibility
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+
+          path = Path("src/gdllama.cpp")
+
+          if not path.exists():
+              raise SystemExit("ERROR: src/gdllama.cpp was not found")
+
+          source = path.read_text()
+
+          pattern = (
+              r'llama_sampler_init_penalties\s*\(\s*'
+              r'penalty_last_n\s*,\s*'
+              r'penalty_repeat\s*,\s*'
+              r'0\.0f\s*,\s*'
+              r'0\.0f\s*'
+              r'\)'
+          )
+
+          replacement = """llama_sampler_init_penalties(
+                  llama_vocab_n_tokens(llama_model_get_vocab(model)),
+                  penalty_last_n,
+                  penalty_repeat,
+                  0.0f,
+                  0.0f
+              )"""
+
+          source, count = re.subn(pattern, replacement, source)
+
+          if count != 1:
+              raise SystemExit(
+                  f"ERROR: Expected exactly 1 old penalties call, found {count}. "
+                  "Check the model variable name and source code."
+              )
+
+          path.write_text(source)
+          print("SUCCESS: llama_sampler_init_penalties API call patched.")
+          PY
 
       - name: Install Android NDK
         run: |
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           [ -x "$SDKM" ] || SDKM=$(find "$ANDROID_HOME" -name sdkmanager -type f | head -n1)
+
           V="${{ inputs.ndk_version }}"
           if [ "$V" = "latest" ]; then
             V=$("$SDKM" --list 2>/dev/null | grep -oE 'ndk;[0-9.]+' | sed 's/ndk;//' | sort -V | uniq | tail -n1)
           fi
+
           echo "NDK version: $V"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "ndk;$V" > /dev/null
+
           echo "NDK=$ANDROID_HOME/ndk/$V" >> "$GITHUB_ENV"
           ls "$ANDROID_HOME/ndk/$V" | head -n 5
 
@@ -168,12 +225,19 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p logs out
+
           if [ "$ABI" = armeabi-v7a ]; then
-            CF="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp"; LDF=""
-            EXTRA="-DGGML_CPU_AARCH64=OFF -DGGML_CPU_REPACK=OFF"; SUF=arm32
+            CF="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp"
+            LDF=""
+            EXTRA="-DGGML_CPU_AARCH64=OFF -DGGML_CPU_REPACK=OFF"
+            SUF=arm32
           else
-            CF=""; LDF="-Wl,-z,max-page-size=16384"; EXTRA=""; SUF=aarch64
+            CF=""
+            LDF="-Wl,-z,max-page-size=16384"
+            EXTRA=""
+            SUF=aarch64
           fi
+
           cmake -S . -B build -GNinja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
@@ -183,16 +247,27 @@ jobs:
             -DGODOT_DISABLE_EXCEPTIONS=OFF -DGODOTCPP_DISABLE_EXCEPTIONS=OFF $EXTRA \
             -DCMAKE_C_FLAGS="$CF" -DCMAKE_CXX_FLAGS="$CF -Wno-c++11-narrowing" \
             -DCMAKE_SHARED_LINKER_FLAGS="$LDF" 2>&1 | tee logs/configure.log
-          [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "CONFIGURE FAILED"; exit 1; }
+
+          [ "${PIPESTATUS[0]}" -eq 0 ] || {
+            echo "CONFIGURE FAILED"
+            exit 1
+          }
+
           if [ "$ABI" = armeabi-v7a ]; then
             sed -i -E 's/-mfpu=[A-Za-z0-9.-]+/-mfpu=neon-vfpv4/g; s/-march=armv8[A-Za-z0-9.+-]*/-march=armv7-a/g' build/build.ninja
           fi
+
           cmake --build build --target godot_llm -j "$(nproc)" -- -k 0 2>&1 | tee logs/build.log
+
           if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-            echo "=== ERRORS ==="; grep -nE "error|undefined" logs/build.log | head -60; exit 1
+            echo "=== ERRORS ==="
+            grep -nE "error|undefined" logs/build.log | head -60
+            exit 1
           fi
+
           LIB=$(find build -name libgodot_llm.so | head -n1)
           test -n "$LIB"
+
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$LIB"
           cp "$LIB" out/libgodot_llm.android.release.$SUF.so
           echo "${{ inputs.api_version }}" > out/compat-$SUF.txt
@@ -208,13 +283,20 @@ jobs:
       - name: Verify library
         run: |
           set -euo pipefail
+
           F=$(ls out/*.so)
           cat out/compat-*.txt
           readelf -h "$F" | grep -E "Class|Machine"
           readelf -A "$F" | grep -E "Tag_CPU_arch|Tag_FP_arch|Tag_Advanced_SIMD" || true
+
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only "$F" | grep -w llm_library_init
           readelf -d "$F" | grep NEEDED
-          if readelf -d "$F" | grep -E 'libvulkan|libc\+\+_shared|libomp|libggml|libllama'; then echo "Unwanted dependency"; exit 1; fi
+
+          if readelf -d "$F" | grep -E 'libvulkan|libc\+\+_shared|libomp|libggml|libllama'; then
+            echo "Unwanted dependency"
+            exit 1
+          fi
+
           if [ "$ABI" = armeabi-v7a ]; then
             readelf -h "$F" | grep -E "Class:.*ELF32"
             readelf -h "$F" | grep -E "Machine:.*ARM$"
@@ -222,6 +304,7 @@ jobs:
           else
             readelf -h "$F" | grep -E "Machine:.*AArch64"
           fi
+
           ls -l "$F"
 
       - uses: actions/upload-artifact@v4
@@ -232,6 +315,7 @@ jobs:
   package:
     needs: build
     runs-on: ubuntu-22.04
+
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -242,11 +326,14 @@ jobs:
       - name: Assemble addon
         run: |
           set -euo pipefail
+
           D=dist/addons/godot_llm
-          mkdir -p $D/bin
-          cp libs/*.so $D/bin/
+          mkdir -p "$D/bin"
+          cp libs/*.so "$D/bin/"
+
           V=$(cat libs/compat-*.txt | sort -V | head -n1)
           rm -f libs/compat-*.txt
+
           {
             echo '[configuration]'
             echo 'entry_symbol = "llm_library_init"'
@@ -257,9 +344,10 @@ jobs:
             echo 'android.release.arm32 = "bin/libgodot_llm.android.release.arm32.so"'
             echo 'android.debug.arm64 = "bin/libgodot_llm.android.release.aarch64.so"'
             echo 'android.release.arm64 = "bin/libgodot_llm.android.release.aarch64.so"'
-          } > $D/godot_llm.gdextension
-          cat $D/godot_llm.gdextension
-          ls -l $D/bin
+          } > "$D/godot_llm.gdextension"
+
+          cat "$D/godot_llm.gdextension"
+          ls -l "$D/bin"
 
       - uses: actions/upload-artifact@v4
         with:
