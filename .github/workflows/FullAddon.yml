@@ -212,9 +212,13 @@ jobs:
             sed -i -E 's/-mfpu=[A-Za-z0-9.-]+/-mfpu=neon-vfpv4/g; s/-march=armv8[A-Za-z0-9.+-]*/-march=armv7-a/g' build/build.ninja
           fi
           cmake --build build --target godot_llm -j "$(nproc)" -- -k 0 2>&1 | tee logs/build.log
-          if [ "${PIPESTATUS[0]}" -ne 0 ]; then
-            echo "=== ERRORS ==="; grep -nE "error|undefined" logs/build.log | head -60; exit 1
+          RC=${PIPESTATUS[0]}
+          grep -E "error:|undefined reference" logs/build.log | head -15 > logs/errors.txt || true
+          if [ -s logs/errors.txt ]; then
+            { echo "### Build errors ($ABI)"; echo '```'; cut -c1-400 logs/errors.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            while IFS= read -r l; do echo "::error::${l:0:300}"; done < logs/errors.txt
           fi
+          [ "$RC" -eq 0 ] || exit 1
           LIB=$(find build -name libgodot_llm.so | head -n1)
           test -n "$LIB"
           "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$LIB"
