@@ -1,0 +1,207 @@
+# ضعه في:  .github/workflows/build-godot-llm-android.yml
+# بعدها: Actions -> "Build Godot-LLM Android (optimized)" -> Run workflow
+#
+# الناتج: artifact اسمه godot_llm_addon_full فيه addons/godot_llm/ كاملة
+#         (arm64 + arm32 + ملف .gdextension) جاهزة تتنسخ لمشروع Godot.
+
+name: Build Godot-LLM Android (optimized)
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "ريبو الإضافة (owner/name) - غيّره لو عندك fork"
+        default: "Adriankhl/godot-llm"
+        required: true
+      repo_ref:
+        description: "branch / tag / commit للإضافة"
+        default: "main"
+        required: true
+      llama_cpp_ref:
+        description: "إصدار llama.cpp (master = الأحدث، أو tag زي b7000)"
+        default: "master"
+        required: true
+      godot_cpp_ref:
+        description: "إصدار godot-cpp (سيبه فاضي لو عاوز اللي في الريبو)"
+        default: ""
+        required: false
+      kv_cache_type:
+        description: "نوع الـ KV cache (q8_0 = نص الذاكرة تقريبا، q4_0 = أقل لكن جودة أقل)"
+        type: choice
+        default: "q8_0"
+        options: [q8_0, q4_0, f16]
+      arm64_arch:
+        description: "-march لـ arm64 (dotprod+fp16 يشتغل على أغلب موبايلات 2018+)"
+        default: "armv8.2-a+dotprod+fp16"
+        required: true
+      build_arm32:
+        description: "ابني arm32 كمان؟"
+        type: boolean
+        default: true
+
+env:
+  REPO: ${{ inputs.repo }}
+  REPO_REF: ${{ inputs.repo_ref }}
+  LLAMA_REF: ${{ inputs.llama_cpp_ref }}
+  GODOT_CPP_REF: ${{ inputs.godot_cpp_ref }}
+  KV_TYPE: ${{ inputs.kv_cache_type }}
+
+jobs:
+  build:
+    name: build ${{ matrix.arch }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, arm32]
+    steps:
+      - name: Skip arm32 if not requested
+        if: matrix.arch == 'arm32' && !inputs.build_arm32
+        run: echo "SKIP=1" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        if: env.SKIP != '1'
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.repo_ref }}
+          submodules: recursive
+
+      - name: Use latest llama.cpp (and optionally godot-cpp)
+        if: env.SKIP != '1'
+        run: |
+          set -e
+          git -C llama.cpp fetch --depth 1 origin "$LLAMA_REF"
+          git -C llama.cpp checkout FETCH_HEAD
+          echo "llama.cpp -> $(git -C llama.cpp log -1 --format='%h %s')"
+          if [ -n "$GODOT_CPP_REF" ]; then
+            git -C godot-cpp fetch --depth 1 origin "$GODOT_CPP_REF"
+            git -C godot-cpp checkout FETCH_HEAD
+            echo "godot-cpp -> $(git -C godot-cpp log -1 --format='%h %s')"
+          fi
+
+      # ---- تعديلات الذاكرة/السرعة (على llama.cpp نفسه، فمش محتاجة نعرف كود الإضافة) ----
+      - name: Patch defaults (low memory + flash attention)
+        if: env.SKIP != '1'
+        run: |
+          set -e
+          case "$KV_TYPE" in
+            q8_0) T=GGML_TYPE_Q8_0 ;;
+            q4_0) T=GGML_TYPE_Q4_0 ;;
+            *)    T=GGML_TYPE_F16 ;;
+          esac
+
+          # 1) KV cache مضغوط (أكبر توفير في الذاكرة مع السياقات الطويلة)
+          perl -0pi -e "s/(\.type_k\s*=\*\/\s*)GGML_TYPE_\w+/\$1$T/g; s/(\.type_v\s*=\*\/\s*)GGML_TYPE_\w+/\$1$T/g" \
+            llama.cpp/src/llama-context.cpp
+          perl -pi -e "s/(ggml_type\s+cache_type_k\s*=\s*)GGML_TYPE_\w+/\$1$T/; s/(ggml_type\s+cache_type_v\s*=\s*)GGML_TYPE_\w+/\$1$T/" \
+            llama.cpp/common/common.h
+
+          # 2) Flash attention تلقائي (مطلوب لـ V cache المضغوط وبيسرّع الـ attention)
+          perl -0pi -e 's/(\.flash_attn_type\s*=\*\/\s*)LLAMA_FLASH_ATTN_TYPE_\w+/$1LLAMA_FLASH_ATTN_TYPE_AUTO/g' \
+            llama.cpp/src/llama-context.cpp
+
+          # 3) mmap شغال و mlock مقفول (النموذج ميتحملش كله في الرام)
+          perl -0pi -e 's/(\.use_mmap\s*=\*\/\s*)\w+/$1true/g; s/(\.use_mlock\s*=\*\/\s*)\w+/$1false/g' \
+            llama.cpp/src/llama-model.cpp llama.cpp/src/llama.cpp 2>/dev/null || true
+
+          echo "---- verification ----"
+          grep -nE "\.type_k|\.type_v|\.flash_attn_type" llama.cpp/src/llama-context.cpp || echo "WARN: params not found in llama-context.cpp"
+          grep -nE "cache_type_[kv]" llama.cpp/common/common.h | head -4 || true
+
+      - name: Setup toolchain
+        if: env.SKIP != '1'
+        run: |
+          set -e
+          python3 -m pip install --user scons
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+          echo "NDK: $ANDROID_NDK_LATEST_HOME"
+          ls "$ANDROID_NDK_LATEST_HOME" | head -3
+
+      - name: Show build system (diagnostics)
+        if: env.SKIP != '1'
+        run: |
+          ls
+          ls addons/godot_llm 2>/dev/null || true
+          grep -nE "Variables|opts\.Add|AddVariables|ARGUMENTS" SConstruct | head -30 || true
+
+      - name: Build
+        if: env.SKIP != '1'
+        run: |
+          set -e
+          touch .build_stamp
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            CC_FLAGS="-O3 -march=${{ inputs.arm64_arch }} -ffunction-sections -fdata-sections"
+            LD_FLAGS="-Wl,--gc-sections -Wl,-z,max-page-size=16384"
+          else
+            CC_FLAGS="-O3 -ffunction-sections -fdata-sections"
+            LD_FLAGS="-Wl,--gc-sections"
+          fi
+          scons platform=android arch=${{ matrix.arch }} target=template_release \
+                optimize=speed ccflags="$CC_FLAGS" linkflags="$LD_FLAGS" -j"$(nproc)"
+
+      - name: Collect + strip library
+        if: env.SKIP != '1'
+        run: |
+          set -e
+          STRIP="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          [ "${{ matrix.arch }}" = "arm64" ] && NAME=aarch64 || NAME=arm32
+          mkdir -p out/bin
+          SO=$(find . -name "*.so" -newer .build_stamp -not -path "./llama.cpp/*" -not -path "./godot-cpp/*" \
+               | grep -i android | head -1)
+          [ -z "$SO" ] && SO=$(find . -name "*.so" -newer .build_stamp -not -path "./out/*" | head -1)
+          [ -z "$SO" ] && { echo "::error::no .so produced - شوف لوج الـ Build"; exit 1; }
+          echo "built: $SO"
+          cp "$SO" "out/bin/libgodot_llm.android.release.$NAME.so"
+          "$STRIP" --strip-unneeded "out/bin/libgodot_llm.android.release.$NAME.so"
+          ls -lh out/bin
+
+      - uses: actions/upload-artifact@v4
+        if: env.SKIP != '1'
+        with:
+          name: lib-${{ matrix.arch }}
+          path: out/bin/*.so
+
+  package:
+    name: package addon
+    needs: build
+    if: always() && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.repo_ref }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lib-*
+          path: libs
+          merge-multiple: true
+
+      - name: Assemble addon
+        run: |
+          set -e
+          mkdir -p pkg/addons/godot_llm/bin
+          # ملفات الإضافة غير الثنائية (سكربتات/أيقونات... إلخ) من الريبو
+          [ -d addons/godot_llm ] && cp -r addons/godot_llm/. pkg/addons/godot_llm/ || true
+          rm -f pkg/addons/godot_llm/bin/*.so
+          cp libs/*.so pkg/addons/godot_llm/bin/
+          cat > pkg/addons/godot_llm/godot_llm.gdextension <<'EOF'
+          [configuration]
+          entry_symbol = "llm_library_init"
+          compatibility_minimum = "4.3"
+
+          [libraries]
+          android.debug.arm32 = "bin/libgodot_llm.android.release.arm32.so"
+          android.release.arm32 = "bin/libgodot_llm.android.release.arm32.so"
+          android.debug.arm64 = "bin/libgodot_llm.android.release.aarch64.so"
+          android.release.arm64 = "bin/libgodot_llm.android.release.aarch64.so"
+          EOF
+          sed -i 's/^          //' pkg/addons/godot_llm/godot_llm.gdextension
+          find pkg -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot_llm_addon_full
+          path: pkg/
