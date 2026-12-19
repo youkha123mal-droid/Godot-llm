@@ -1,0 +1,291 @@
+name: Build Godot LLM (from scratch, latest llama.cpp)
+
+# Builds a new GDExtension "GDLlama" (CPU only) for Android ARM32 + ARM64 against the newest llama.cpp.
+on:
+  workflow_dispatch:
+    inputs:
+      llama_tag:
+        description: "llama.cpp tag (latest = newest release)"
+        default: "latest"
+      godot_cpp_tag:
+        description: "godot-cpp tag (latest = newest)"
+        default: "latest"
+      api_version:
+        description: "Oldest Godot version the addon must support (godot-cpp 10)"
+        default: "4.3"
+      arm64_arch:
+        description: "Optional ARM64 CPU level, e.g. armv8.2-a+dotprod (faster, newer phones only). Empty = works everywhere"
+        default: ""
+      lto:
+        description: "Link-time optimization (smaller and a bit faster, slower build)"
+        default: "false"
+      ndk_version:
+        description: "Android NDK version, e.g. 28.0.13004108 (latest = newest)"
+        default: "latest"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [armeabi-v7a, arm64-v8a]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      ABI: ${{ matrix.abi }}
+    steps:
+      - name: Get sources
+        run: |
+          TAG="${{ inputs.llama_tag }}"
+          if [ "$TAG" = "latest" ]; then
+            TAG=$(gh release view --repo ggml-org/llama.cpp --json tagName -q .tagName)
+          fi
+          GTAG="${{ inputs.godot_cpp_tag }}"
+          if [ "$GTAG" = "latest" ]; then
+            TAGS=$(git ls-remote --tags --refs https://github.com/godotengine/godot-cpp | sed 's#.*refs/tags/##')
+            GTAG=$(echo "$TAGS" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)
+            [ -n "$GTAG" ] || GTAG=$(echo "$TAGS" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+$' | sort -V | tail -n1 || true)
+            [ -n "$GTAG" ] || GTAG=$(echo "$TAGS" | grep -E '^godot-[0-9.]+-stable$' | sort -V | tail -n1)
+          fi
+          echo "llama.cpp: $TAG   godot-cpp: $GTAG"
+          git clone -q --depth 1 --branch "$TAG" https://github.com/ggml-org/llama.cpp llama.cpp
+          git clone -q --depth 1 --branch "$GTAG" https://github.com/godotengine/godot-cpp godot-cpp
+
+      - name: Check llama.cpp API
+        run: |
+          MISSING=0
+          for f in llama_model_load_from_file llama_model_free llama_init_from_model llama_free \
+            llama_model_get_vocab llama_tokenize llama_token_to_piece llama_vocab_is_eog \
+            llama_batch_get_one llama_decode llama_n_ctx llama_log_set llama_backend_init \
+            llama_model_default_params llama_context_default_params llama_sampler_chain_default_params \
+            llama_sampler_chain_init llama_sampler_chain_add llama_sampler_sample llama_sampler_free \
+            llama_sampler_init_top_k llama_sampler_init_top_p llama_sampler_init_min_p \
+            llama_sampler_init_temp llama_sampler_init_dist llama_sampler_init_greedy \
+            llama_sampler_init_penalties llama_sampler_init_grammar \
+            llama_chat_apply_template llama_model_chat_template; do
+            grep -q "$f" llama.cpp/include/llama.h || { echo "MISSING in llama.h: $f"; MISSING=1; }
+          done
+          [ "$MISSING" = 0 ] || { echo "llama.cpp API changed, the addon code needs an update"; exit 1; }
+
+      - name: Write addon sources
+        run: |
+          cat > pkg.b64 <<'B64EOF'
+          H4sIAAAAAAAAA+08a3fbuLH5Gv0KROlNqYSWJcd2UtnxHsWSHbWy5cpKur27e3goEpJoSySXD8e+
+          qfvb7wweJPiQ7bhNtntKnLOxCAwGg8FgXgC2ufnkm5cWlDc7O+wvlPxf9ru987rd3m1t7bR3of7N
+          m3b7Cdn59qQ9eRKHkRkQ8iTwvOguuPvaf6eluRkG1jeWga9e/3ZrB6qq9f8Oha//3F4uzZXZXPj+
+          NxgDF3h3e3vd+m+/Lqz/1m7rzRPS+ga0FMp/+fo/9wNzvjKJ51q09txxrWVsU7I/92wvMizf37SW
+          ZhjScNP1bIrycVAO5QWUgxr2NA9mRt7KsdSaMAocd67WRIuAmrZac0WtyAuUmrqQ0Xqt5porGvqm
+          RQkjgXyp1Z7bdOa4lBz3jLPx6Eyb6MTVid0gE+KSd8Tegx9zGhnPn7tag1ieG0I3EtAoDlzi7pFb
+          cuU5NgkFyIRcNaAdu15BY63GJgfYh0gE6RA/ni4di5wCW2D4p8e9w2H3/FwTADpraNSwgdNzzqas
+          kxXULw3fjBY6qdcbKYDjRjrSFdHryAid/6M6abe2tvMQruEH1HYs+Nneelts5YwMddIqtk3NyIJh
+          t3Z2i23x+sbI841LnWwXMPrUNZfRjQGsiQzg9m4JtZeU+jrZaBdb5n4MPW9oUELrynQYQElT6C+d
+          yEA2ljVSaudGmy09EydBVz4NTFhu7Nd8OysBgXn62PinnZLWFVDEWltlrZIVAfUpfrebbRVq6nlL
+          oG7hxUvb8OLIjyNYR2/l47BBTO8BDX1qOSZUz8xlWARGHhtcsIAaG1lQivTyyrBMa0GNX2PTjUDE
+          1gHS0DJ9uqaRTRU6G+5aghzYXUGMMrquPYK1sCLnihZB5E4J6BUNQprwKbNbJJDjclbC5r++EySM
+          ZwlI7Sknj/zZm+LmhU+70+FKiW9QHD00wDTyH3aISyzoCG9CECadzANztTKDPeiPsyLWwoxAXbDp
+          QOXtHozDVBZfGvKS/3lH3Hi59CPsqI7LV45pBtnC9zL57AWXNAHn2nQfhzwgQey60PkLH5XclgKF
+          INgKRI2TS90Q9gKnTeP6UCXnBVdRmSoaBA0YgTMWtKmLG4qKzsjLFxfeVCcMPfSh5grBYbEJGtko
+          B4htic7F0UKNNyUNAV1SM5Q0JtV0BQoA1aRACIwPyMvQmbu4RUqmEkLXGixfBCaF2h3kkRmB8mbY
+          jKnj2saKRgvPDjUGyVR7h1MOHDbkTNVBzyWbhFRka4Vs5KsvQs81QtiBK1NyBvGj5OTQSiHL1sYh
+          LeAUQ5UsjCFMycpf0lKq0xVA1ZedJbaxhYxdlExlDVitE2YUTtGkcmF/lko7GNGkqxDbYi/RwID/
+          KWwpDopie0s2N0nO8td+a//p916y/r/1G/j/r1lb3v9vb1f+//coqXetxID1OyMB0B0XoEgNUNsR
+          7NXwnqgAjIYXGCvTCry7QAXymbOkhmlZNHwAsO0E98JemYEDzs4m6IxLMK/TG1BwZhCYN4UoZTn3
+          AidarLByBtEEMYzuaW88GvQMQ4Vz7QB05ubSmzcXAEtd25nVanGIijWnnkBrCVOj2qM5KM152sQ0
+          MNQY1lSbz1eoUgECnJ8lYf9Khc/NHCpnnfd5CRFKGa1PDUMQyVD5MGikyebh6NgYnB6NwBPiTFou
+          V3X4+J+wjk7yNRoFMaenzoxonJB378jx8cmQ9R72P/WHxt+641Pyj3+Qde398Xg0bjDvis2XvHrH
+          0KO7hHhZZRPjHLACB6S902pxaA7eBFMUUq2lkwzgBgdEJGAhbmu3pQyOPAM+8xaVoT8EJooaC1yx
+          sBlHs7fMrAkLpODRrCZGjLYZgQ2CVWguqTuPFloDDVKtBtaIVxBvRqIFhTV05xRG5N4oVIE/aHs0
+          JC6EqMBSdIsdECGTfJwcbbwFv+fXmGLcLaeATnVEkCLD8tBqg6zCEGXeGZ+N6OGymXAWwUxmXkA0
+          0TQFsYfW9h7/tf+ObJMXL5IPl9e/esV5H7voRVGbyxoySMtUNcKfXFgD7PKLXEjNIi9I6/oQlg+k
+          oHX9Vq4jxrKOG1OxWAmxEKIBYoscIPRRi/wAJHXkdx+/X6ffh/i9Bd9tRCPWiFPPMf1AJEUA5KLf
+          nSylK5cJXPgO/EHdEhIzoGxB0LU2p0tKpjcksX7JErmke/YXoMLzb1huBGSKoPcFeORycacfANb7
+          0CyAKKln8UTBtUa2CdkMgUP8Z6fDJBQwNS2Q6gCkTyd2vhkQJs3AgzGd7R/BbLtMOR7ArKBDWtHp
+          eBDEaaGeqRv3uz3mlcKiOm4T3DR03QAhW04gEHDU2bYGvpgu8hDRkDp5RYA8ZX2SEKj2NAbds7sN
+          yw5yDP0dd+MA95TcSQCEyPP00usyeu1yehnB9BoJvoLAFH1RkHB6nR0JhRN+C9kUhGJ8m+iSpz0n
+          kLhX5iU10LwE1IqDEOJUw5yG3jKGcMdmWmGKgQlAlDMc4vYHzOBv48GkL1kOXR7E889gpChjOix6
+          OdM/L2AQXETOAt8LncjxMO+1n/IAxts4AMcfYsApxMY0SODFZ5vs75OtFpsfIGXws2UcLlR1yTl4
+          m+bf3g9Oe9onzL41yM+gb9FU9953OkqUpfWMk/7kw6in1XG4Onnugky/EO5+pyPSdI29ByAIBQKw
+          YLD4Ma1nMIUqpm6PJwb648nftbMAFiSIbgbuzGPkMhpUdAlpe9nJfeCz08kHnZz/3uYoqF4/U+ZY
+          JLhzsTHKjWAB96o6nfPJeHB6nE1rSgKMD4PTiXE0GPZhkJfN+TyeYX4mhwFg8nnPLIJx9/QYMexu
+          66+33uy+1dvrsCi50XIUG239bftPW3dhSPKn5Rhaenv3ru4ii1reua1vtbbvpD/+qv657ixPW96U
+          zdSWw/Bc7bq2JFtbDiATtuWtac52TTtY8iJPjoaj7iSXuV23Klt6q9kqY6xEwnO7axf1nu4i+fvY
+          7vns8NrlzeBJ0bwfjYbl6eMHgYr08RrYQvZ4HVwhe7wGkGeP1zQq2eM1EDJ5vLY5yR0XIKQ2yqaO
+          14KpyeN7gHj6GFPH9yjrQr4QgytOB/4S2Tr8qSQDsxq9gEInvf7Rp+5QpLSZC5ivQZv8ANIw1YiD
+          8/wi/kKvVqWsQAp2edR4ZXlIhRs5e1iEfcAQxcRlzjgW2h+ANE1QZpGl9Q9AoqZNs2jUlodRo27O
+          AkmZnbvHXYDzwfEpLNYJw8XMf24xYh+iWkAGqijjJOSFv+7Sz4KtjQcjB1fJCRcPwT4DZ1dBD25k
+          MrM0+8sCXVhHcIWFv47uMj8UaV54jotRnHSZlWpNOK4IzZnNIJQjGWMWUKolC8HSCVkH6BFHDTiI
+          ZcK8wGcEB57aWp1h4Z2AJ3wLnZorqvG6hp6L9WQop6MPHzVkaC9YxOLOlMLHHeMglQljMF5COBYj
+          pcdQnF/ZUOlr+Pm0eOAF3Xk+x1pSM2ArxPtjogpcUo3nwXTZJQWQDiZoqZCsUBjUeuC1GS8j0c7w
+          rvym4rVgQN3itTGeKK1MRZ5k5dJjyRIZSUny1YHY1p2BAjMwm6Ahm9LVWvkymHumMKg0ikM84ozk
+          jxjLMfa/IvU//uzip0gRlgV3ygIBWnFcmI/GRBqhoF7vPKvjGy0VFCAcUJtx5MH4DnLipxe/lMkY
+          75rpizsbOqxkfP5MZPVA8d/IvfqUAb0C3vzsbmxsKFkYzBdCTY4Xtyk/MvsF0eS2DKsSu4afxXIq
+          YM5NcbIraUHhf6akcRQQncgPlrDBfZPZExkqoDVHBNYoNAgSMhsW8YsD538ZO18YLqxXnmVOyUv+
+          JyvBGO2x+mSjZledW2fohLTxD8E9rEBngFOZSUqDuc4Ng4AGuu5LFDsxR2VX8zH5JZ993pF1WdEw
+          NOf0gKzCeZhIDw7NXZacCCFU04/DhYEpQO2L4tkofQTnyK3MHJf0E35QOutcL5VenPUBmcYzTQEX
+          KepX6sBJHbvKw6bjylyYMmnT95c3KbcYO38g7E+H1BFkhZaDES3T0eyD4+cXNXQkKGnG36l4iFS+
+          Sw648CitnI9YAYKOVZghwi5PfwMybxVS90krm61DJaQlehSz65IU1oS+kcQhlgQcK7CwmjqgmN1t
+          cjlDph6EabFS0yJbSoyLhcbFijBNyeRiZV5rb8XGVHMZCSyL61XotoAWTQlgnIUEN0aAydQAHyPB
+          yTqyrYiStfhcNoZymaTTAdG1P5uggaCXFYOD4lo3nPspGhf3f5ILAaHBLLygQ1Z2MuMk1G7rSMQm
+          2WokU5I9AGWUq0v4kh8MKOikSBef9XQ0vOe13ZCWtiQq5erJb0Y3PjXQoLOjqcnfz/rGX98arbvc
+          ELF25CVfW14J7mzEbT5X2kKZWam1B+iM6s5KKrf4FkwPJFWOoEXBDTFJuAJXkQaZBFijLiWUr4WH
+          c9jgtMAHdXG/MBUuLyXlTENGISVaVyctnTyTSlxc7pIXhjKKmA1yQOBPqCls9y7xxp2cNKNrH7wq
+          dgr4aOJwkGRzMgBWI5vz9KZagQ/JPE5k/94a7guaTEyAq2riNiPvYi+z8TliViUxs3OuHG14PsWA
+          voocYV01dmjCtiWeVbKYWsGNFqPOSYeAIjlDnDlIbkZWSAkiTlVWy4UmRtQYu6imWtSidndcJuda
+          WUNeASZyj4sj8gZZu1yGxbRtDUfXc4Oz7SWwSMlRESfiU8c7GHXVmcrm1fC2UbvZmj2SBI7MoaGW
+          v9eaT9+1YBD+r0qMkqdk++LxlMxBimyhlG8JxXt7X4RhZDle1JHCNH41boaAo0lN7qOw+JpIqrY5
+          oq9GwpKqmkitPhYJcl1l/SPR2E4YaZiGRgUD9mc47J50jV7/qPtxODHO+/0e2CMNTzNfbxlgUTFh
+          LXeY6j17Mb8MbLOrpyz9BC2w4bIpSXHtQLlfsFeIvbwk+kI/dX30FSbneRhLpT6zEtVJXZS4R5zA
+          BF65R1C8fSCAEzfSVcQvzY+sTTCJ7s0wnuI+buHJIPcvZUty1cNNLnYIBVOW8WbxWjYUQf4onrhc
+          F0W/T8vcoqwTpd6acFi2AP7sE1Xj47EyrovUdQgBLHSnnAw2krQiqfvGcTbcqZ5BtkGc1DNnAmlT
+          CzwLNB9SRBlxLGLzXKopphKUvsMYiTovWQykTUk1qFiF6SP8aBg9LXZRZkGFRaonx+DC68BTYzmX
+          jEWW62yLjErK5aUD0sB8OXEMJ/YSt66dtH4vOaLOsJOtLMv0wY90mH2OWNWlzDIS7hhlNzP/K/Y5
+          4+RGO8dmZmIMJzSoN5f2BlAlkRAw51JuFBbeQvjw09bO7i97yhordMC/hu9QiyrIWGCjsxs93gzj
+          jwbzvsqPZco2FhNp9S4Sw+emKjvhz6tXyo7n6kZlKF4rmDkuqD7RyERGwdzpuLDUZZNnNDE5gPg1
+          5+4UIR8mwy8Yc9qPFVwxa0zN7xWoYLQydgiLzDUgE6tE16heysO1V6kzxb09FLU0gFAdQJ7uUSW8
+          GCSwZuFElOV9cPmy/jPWJBFzIWGduzKfSfM+Il+rZhuVYOm2mIfOXhOX48rzkuy8k1xm8YJ/PpGZ
+          nV3hpYByZYrlhNNrCIL/K785pXPHDY3PTrTQ6vwqWF2shOhqh6i26uJ+V3ItkpMVbqKLDXhQhFnS
+          l/HqQiYJMY3M7xvy9K9o4ThFC3yIJsli0XDG79Kei6u0/F4I3iQF64sXdjYO5ktvyg9McVYMU84t
+          /NeRAuHJqqKCU47PSp5t3LW27XTzPfyARiBK8/HitEcKCu8iLTjPE2g/RQsnZIHCL1pmMYH5AJok
+          vFmWW4a6fEsWD7ylj5SXRp5yTsiTBD34fGfdwViDPSti01eEvrVXWIBv9vpELuIzpRKvn2UUFahj
+          42w8OJ1odUkRUeCJw8PSMPZ9L0BTDcEpLgsYP2dp63hhkpjk+P3pkXwsxQ73YflkCI5CdYErnmxs
+          9vrnoplkoYVMZ47qYT+KauHwpRWZ03qGSY6coFIezCR3flHMLxrl/P+3vM5Bfq6dLEeXUsi/yxmB
+          g9w/sYumeI0mdlTZRNedEd3/bOguDSBtuLTUnkvMJe7YG/m4p/6dlv4+tbJGX8gHidKAr9EWRWWR
+          0WRyEPmuiYZl5qzk2VXhtPv2m75x4u9/AjCRIHKBgSnT8N/9DOie9/9brfZO7v3P9tbOVvX+53sU
+          5cmMDfJH3RB2rMHuWM1Mi7IXLl/73j8HBnbyjvc57FeuOfsWae3TGraZMHvjcF9GuGwxqK0T9mcg
+          25geGqZPahINxl+vQChyMup9HPaNwelgMugOB//bnQxGp+Ipy/lh/7SvKjm+2WV4Y0EMaPPkKaqB
+          4964fzw4n/THRuZ/CaB467H7n0I1CwA4Zbj6qL8P69DnuNeXwvCeu/l9o//j2Wg8IUjv0pkGZnDD
+          J63ADqTcHNMIvFCra9ug+ULis/gPNLaFWTis0onSjd2AGnKcZ1EA4GKADFSWL+Qlz9ylNQ3+/2FI
+          CXdY6NbpYMfRFF1iJi2GN73QyihShi3gRmsg+jYTbZmuIl6eL1nR8m7w3wqc4sgLtDWSkOmHBhLg
+          nVWcZXxKHX8tpt0vDalBSrBLub39xoamKv+Rpbl5eGJe0iFIZtiMrr+JibvH/re3dnfz73+3d3Yr
+          +/89isVeOkn1EtBfYwdD2k/98TkoD/K6udVq1MSLXy3JjJBDcvjjj40a3tg7POn+pW/Ap3E+6Z72
+          uuMeab9Z12SM+3/9OBj3e2R0qsKcjc4HTFsNTnv9sz78czoxDke9fgL3/uNg2DPOP3ShszEcvD8n
+          o6Mjctg9/NAneDGc1OvkaDQ+7DdqM/A6TGuheeIUh3c9HJ2cwIzUqkn/fHKeqen/2D05G/azlef9
+          MfAj2xNGlECHH8fDRo3g/8ZC+8MX73Y9YWBxJW2NGpgdCFamNvAbj95vOHc3wCcqaUuvxvV/PBx+
+          BGt8NB6dGN3hkAMLu6CsEOcUKffuSe7Rf6MGmwANovDADDkynoamOM/Gg0/dSR97Jz2Wjnsphi8H
+          TqbF07qNmjOTj5GRaw9Fs/TmjIHQu1EZqqpUpSpVqUpVqlKVqlSlKlWpSlWqUpWqVKUqValKVapS
+          lapUpSpVqUpVqlKVqlSlKlWpyn95+X/MBllzAHgAAA==
+          B64EOF
+          base64 -d pkg.b64 | tar xz
+
+      - name: Install Android NDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || SDKM=$(find "$ANDROID_HOME" -name sdkmanager -type f | head -n1)
+          V="${{ inputs.ndk_version }}"
+          if [ "$V" = "latest" ]; then
+            V=$("$SDKM" --list 2>/dev/null | grep -oE 'ndk;[0-9.]+' | sed 's/ndk;//' | sort -V | uniq | tail -n1)
+          fi
+          echo "NDK version: $V"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;$V" > /dev/null
+          echo "NDK=$ANDROID_HOME/ndk/$V" >> "$GITHUB_ENV"
+          ls "$ANDROID_HOME/ndk/$V" | head -n 5
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Build
+        run: |
+          set -uo pipefail
+          mkdir -p logs out
+          if [ "$ABI" = armeabi-v7a ]; then
+            CF="-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=softfp"; LDF=""
+            EXTRA="-DGGML_CPU_AARCH64=OFF -DGGML_CPU_REPACK=OFF"; SUF=arm32
+          else
+            CF=""; LDF="-Wl,-z,max-page-size=16384"; EXTRA=""; SUF=aarch64
+            if [ -n "${{ inputs.arm64_arch }}" ]; then EXTRA="-DGGML_CPU_ARM_ARCH=${{ inputs.arm64_arch }}"; fi
+          fi
+          LDF="$LDF -Wl,--gc-sections"
+          if [ "${{ inputs.lto }}" = "true" ]; then EXTRA="$EXTRA -DGGML_LTO=ON"; fi
+          cmake -S . -B build -GNinja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-24 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DGGML_NATIVE=OFF -DGGML_VULKAN=OFF -DGGML_OPENMP=OFF -DGGML_LLAMAFILE=OFF \
+            -DCMAKE_C_VISIBILITY_PRESET=hidden -DCMAKE_CXX_VISIBILITY_PRESET=hidden -DCMAKE_VISIBILITY_INLINES_HIDDEN=ON \
+            -DGODOTCPP_API_VERSION=${{ inputs.api_version }} \
+            -DGODOT_DISABLE_EXCEPTIONS=OFF -DGODOTCPP_DISABLE_EXCEPTIONS=OFF $EXTRA \
+            -DCMAKE_C_FLAGS="$CF" -DCMAKE_CXX_FLAGS="$CF -Wno-c++11-narrowing" \
+            -DCMAKE_SHARED_LINKER_FLAGS="$LDF" 2>&1 | tee logs/configure.log
+          [ "${PIPESTATUS[0]}" -eq 0 ] || { echo "CONFIGURE FAILED"; exit 1; }
+          if [ "$ABI" = armeabi-v7a ]; then
+            sed -i -E 's/-mfpu=[A-Za-z0-9.-]+/-mfpu=neon-vfpv4/g; s/-march=armv8[A-Za-z0-9.+-]*/-march=armv7-a/g' build/build.ninja
+          fi
+          cmake --build build --target godot_llm -j "$(nproc)" -- -k 0 2>&1 | tee logs/build.log
+          if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+            echo "=== ERRORS ==="; grep -nE "error|undefined" logs/build.log | head -60; exit 1
+          fi
+          LIB=$(find build -name libgodot_llm.so | head -n1)
+          test -n "$LIB"
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-unneeded "$LIB"
+          cp "$LIB" out/libgodot_llm.android.release.$SUF.so
+          echo "${{ inputs.api_version }}" > out/compat-$SUF.txt
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.abi }}
+          path: logs/
+          if-no-files-found: ignore
+
+      - name: Verify library
+        run: |
+          set -euo pipefail
+          F=$(ls out/*.so)
+          cat out/compat-*.txt
+          readelf -h "$F" | grep -E "Class|Machine"
+          readelf -A "$F" | grep -E "Tag_CPU_arch|Tag_FP_arch|Tag_Advanced_SIMD" || true
+          "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D --defined-only "$F" | grep -w llm_library_init
+          readelf -d "$F" | grep NEEDED
+          if readelf -d "$F" | grep -E 'libvulkan|libc\+\+_shared|libomp|libggml|libllama'; then echo "Unwanted dependency"; exit 1; fi
+          if [ "$ABI" = armeabi-v7a ]; then
+            readelf -h "$F" | grep -E "Class:.*ELF32"
+            readelf -h "$F" | grep -E "Machine:.*ARM$"
+            readelf -A "$F" | grep -E "Tag_CPU_arch: v7"
+          else
+            readelf -h "$F" | grep -E "Machine:.*AArch64"
+          fi
+          ls -l "$F"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lib-${{ matrix.abi }}
+          path: out/
+
+  package:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: lib-*
+          merge-multiple: true
+          path: libs
+
+      - name: Assemble addon
+        run: |
+          set -euo pipefail
+          D=dist/addons/godot_llm
+          mkdir -p $D/bin
+          cp libs/*.so $D/bin/
+          V=$(cat libs/compat-*.txt | sort -V | head -n1)
+          rm -f libs/compat-*.txt
+          {
+            echo '[configuration]'
+            echo 'entry_symbol = "llm_library_init"'
+            echo "compatibility_minimum = \"${V:-4.2}\""
+            echo
+            echo '[libraries]'
+            echo 'android.debug.arm32 = "bin/libgodot_llm.android.release.arm32.so"'
+            echo 'android.release.arm32 = "bin/libgodot_llm.android.release.arm32.so"'
+            echo 'android.debug.arm64 = "bin/libgodot_llm.android.release.aarch64.so"'
+            echo 'android.release.arm64 = "bin/libgodot_llm.android.release.aarch64.so"'
+          } > $D/godot_llm.gdextension
+          cat $D/godot_llm.gdextension
+          ls -l $D/bin
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: godot_llm_addon
+          path: dist/
